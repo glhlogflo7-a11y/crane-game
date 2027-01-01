@@ -169,6 +169,12 @@
     background: #e94584; color: #fff; border: none; border-radius: 999px;
     padding: 10px 26px; font-size: 14px; font-weight: 700; cursor: pointer;
   }
+  /* 新しい版のお知らせ。さわれる所のじゃまをしない */
+  #verCheck, #verNote { position: absolute; pointer-events: none; z-index: 30; color: #fff; font-weight: 700; text-align: center; }
+  #verCheck { inset: 0; display: none; align-items: center; justify-content: center; background: rgba(13,15,22,0.82); font-size: 17px; line-height: 1.8; }
+  #verCheck.show { display: flex; }
+  #verNote { left: 50%; top: 14px; transform: translateX(-50%); padding: 10px 18px; border-radius: 999px; background: #15803d; font-size: 15px; white-space: nowrap; opacity: 0; transition: opacity .3s; }
+  #verNote.show { opacity: 1; }
 </style>
 </head>
 <body>
@@ -194,6 +200,8 @@
       <div id="viewChips">
         <button data-az="0" class="on">正面</button><button data-az="90">右</button><button data-az="180">後ろ</button><button data-az="270">左</button><button id="btnNear" aria-label="近づく・はなれる">🔍</button>
       </div>
+      <div id="verCheck">新しい版があるか<br>調べています…</div>
+      <div id="verNote" role="status"></div>
       <button class="hit-btn" id="hitBtn1" aria-label="1 右へ移動"><span class="face">1<i>▶</i></span></button>
       <button class="hit-btn" id="hitBtn2" aria-label="2 奥へ移動"><span class="face">2<i>▶</i></span></button>
       <button class="hit-btn rect" id="hitCoin" aria-label="100円投入"><span class="face"><span>🪙 100円</span><span id="padCredit">のこり 5</span></span></button>
@@ -239,8 +247,8 @@
 
 <script>
 (() => {
-  const VERSION = '360試作-01';
-  const RELEASED = '2027-01-01 金 14:49'; // 公開した日時。空の時は「未公開」と出す
+  const VERSION = '360試作-02';
+  const RELEASED = '2027-01-01 金 15:32'; // 公開した日時。空の時は「未公開」と出す
   document.getElementById('verLabel').textContent = 'クレーンゲーム 版 ' + VERSION + (RELEASED ? '（' + RELEASED + ' 公開）' : '（未公開）');
 
   const CW = 750, CH = 1000;
@@ -1408,6 +1416,87 @@
     requestAnimationFrame(loop);
   }
 
+  // --- 自動で新しい版に切りかえる ---
+  // 調べるのは、開いた時と、10分以上はなれて戻った時だけ。遊んでいる途中は切りかえない。
+  // 新しい版を公開する時は version.json の番号も書きかえる。絵や stage の中身をかえた時はファイル名の番号をかえる（古い物と混ざらない）
+  const AWAY_MS = 10 * 60 * 1000, WAIT_MS = 2000, GIVEUP_MS = 8000, CARRY_KEY = 'crane360_carry_v1';
+  const verNo = (v) => { const m = /^360試作-(\d{2})$/.exec(v); return m ? +m[1] : 0; }; // 決まった形の番号だけ受けつける
+  const verCheckEl = document.getElementById('verCheck'), verNote = document.getElementById('verNote');
+  const canCheck = /^https?:$/.test(location.protocol); // 1つのファイルの控えでは調べない
+  const triedVer = new URLSearchParams(location.search).get('v'); // 自動の切りかえで来た時の、行き先の番号
+  let touched = false, switched = false, hiddenAt = 0, checking = false;
+
+  // クレジット・獲得した数・音の切入を、切りかえの後へわたす
+  function saveCarry() {
+    try { sessionStorage.setItem(CARRY_KEY, JSON.stringify({ credit, got: gotCount, sound: soundOn })); return true; } catch (_) { return false; }
+  }
+  (function loadCarry() {
+    let c = null;
+    try { c = JSON.parse(sessionStorage.getItem(CARRY_KEY)); sessionStorage.removeItem(CARRY_KEY); } catch (_) {}
+    // 使うのは、自動で切りかえた時と、スマホがはなれている間にページを閉じていた時だけ。自分で開き直した時は始めから
+    if (c && (triedVer || document.wasDiscarded)) {
+      const int = (n, max) => Number.isInteger(n) && n >= 0 && n <= max;
+      if (int(c.credit, 99)) credit = c.credit;
+      if (int(c.got, 99999)) { gotCount = c.got; document.getElementById('gotCountLabel').textContent = `獲得: ${gotCount}個`; }
+      if (c.sound === false) { soundOn = false; btnSound.textContent = '🔇'; }
+      switched = triedVer === String(verNo(VERSION));
+    }
+    if (triedVer && canCheck) { // 住所は元の短い形にもどす
+      const u = new URL(location.href); u.searchParams.delete('v');
+      try { history.replaceState(history.state, '', u); } catch (_) {}
+      if (switched) { u.hash = ''; fetch(u, { cache: 'reload' }).catch(() => {}); } // 次に開いた時も新しい版が出るように、スマホの写しを新しくする
+    }
+  })();
+  function showNote() {
+    switched = false;
+    verNote.textContent = '✓ 新しい版になりました（' + VERSION.slice(-3) + '）';
+    verNote.classList.add('show');
+    setTimeout(() => verNote.classList.remove('show'), 3000);
+  }
+
+  // だれも遊んでいない時だけ true
+  const idle = () => !touched && !holdingBtn && state === 'ready1' && !turn.on && !prizes.some(p => p.falling) && !document.querySelector('.modal-bg.open, .prize-toast.open');
+  addEventListener('pointerdown', () => { if (ready) { touched = true; verCheckEl.classList.remove('show'); } }, true);
+  addEventListener('keydown', () => { if (ready) touched = true; }, true);
+
+  async function checkVersion(first) {
+    if (!canCheck || checking) return;
+    checking = true;
+    const stop = new AbortController(), timer = setTimeout(() => stop.abort(), GIVEUP_MS);
+    try {
+      const res = await fetch('version.json?t=' + Date.now(), { cache: 'no-store', signal: stop.signal });
+      const text = res.ok ? await res.text() : '';
+      const to = text.length < 200 ? verNo(JSON.parse(text).version) : 0;
+      if (to <= verNo(VERSION)) return;
+      if (first && triedVer === String(to)) return; // 切りかえて来たのに、まだ古い版だった。今回はこのまま遊べるようにする
+      // 新しいページが本当に届くかを先に見る（古い写しが残っている間は切りかえない）
+      const u = new URL(location.href); u.hash = ''; u.searchParams.set('v', to);
+      const page = await fetch(u, { cache: 'reload', signal: stop.signal });
+      if (!page.ok || !(await page.text()).includes(`const VERSION = '360試作-${String(to).padStart(2, '0')}'`)) return;
+      if (!idle() || document.hidden || !saveCarry()) return;
+      location.replace(u); // 今たしかめた物がそのまま開く
+      return true;
+    } catch (_) { // つながらない・おそい・こわれている時は、だまって今の版のまま
+    } finally { clearTimeout(timer); checking = false; }
+  }
+  if (canCheck) {
+    verCheckEl.classList.add('show');
+    const hide = () => verCheckEl.classList.remove('show');
+    setTimeout(hide, WAIT_MS);
+    checkVersion(true).then(going => { if (!going) hide(); });
+  }
+  const onLeave = () => { if (!hiddenAt) hiddenAt = Date.now(); saveCarry(); };
+  const onBack = () => {
+    const away = hiddenAt ? Date.now() - hiddenAt : 0;
+    hiddenAt = 0;
+    if (!ready || away < AWAY_MS) return;
+    touched = false;
+    if (idle()) checkVersion(false);
+  };
+  document.addEventListener('visibilitychange', () => { if (document.hidden) onLeave(); else onBack(); });
+  addEventListener('pagehide', onLeave);
+  addEventListener('pageshow', (e) => { if (e.persisted) onBack(); });
+
   updateVisuals(0);
   loadStage().then(initAssets).then(() => {
     ready = true;
@@ -1415,6 +1504,7 @@
     for (const p of prizes) p.vis = null;
     updateVisuals(0);
     updateGuide();
+    if (switched) showNote();
   });
   requestAnimationFrame(loop);
 
